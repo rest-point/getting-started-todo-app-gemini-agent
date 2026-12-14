@@ -1,0 +1,302 @@
+name: CI · Publish · Promote
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target_env:
+        description: Helm 승격 대상 환경
+        type: choice
+        options: [dev, stg, prod]
+        default: dev
+      image_tag:
+        description: 승격할 40자리 커밋 SHA. 비우면 현재 main을 빌드하고 게시합니다.
+        type: string
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/rest-point/todo-gemini-agent-workflow
+  GAR_REGISTRY: asia-northeast3-docker.pkg.dev
+  GAR_IMAGE: asia-northeast3-docker.pkg.dev/kimjunseok-hw-20180360/kimjunseok-repo/todo-gemini-agent-workflow
+  CONFIG_REPO: rest-point/todo-lab-config_helm
+
+jobs:
+  backend:
+    name: Backend · Python 3.14
+    if: github.event_name != 'workflow_dispatch' || inputs.image_tag == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - name: Check syntax and undefined names
+        run: ruff check --isolated --select E9,F63,F7,F82 --output-format github .
+      - name: Run backend tests with coverage
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/hw4-coveragerc" <<'EOF'
+          [run]
+          source = src
+          omit = */persistence/postgres.py
+          EOF
+          python -m pytest --cov --cov-config="$RUNNER_TEMP/hw4-coveragerc" \
+            --cov-report=term-missing --cov-report=xml --cov-fail-under=80
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-coverage
+          path: backend/coverage.xml
+          retention-days: 1
+          if-no-files-found: error
+
+  client:
+    name: Client · Node.js 22
+    if: github.event_name != 'workflow_dispatch' || inputs.image_tag == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+
+  docker:
+    name: Build and smoke-test image
+    needs: [backend, client]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the linux/amd64 final image once
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: final
+          platforms: linux/amd64
+          push: false
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=docker,dest=${{ runner.temp }}/hw4-image.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Check the app and greeting route
+        shell: bash
+        run: |
+          docker load -i "$RUNNER_TEMP/hw4-image.tar"
+          docker run --detach --name todo-hw4 --publish 127.0.0.1:3000:3000 "$IMAGE:$GITHUB_SHA"
+          trap 'docker rm -f todo-hw4 >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..35}; do
+            if curl --fail --silent --max-time 4 http://127.0.0.1:3000/api/greeting >/dev/null; then
+              curl --fail --silent --show-error http://127.0.0.1:3000/ --output "$RUNNER_TEMP/hw4-app.html"
+              grep -Fq 'Todo App' "$RUNNER_TEMP/hw4-app.html"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs todo-hw4
+          exit 1
+      - name: Save the tested image for publishing
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hw4-tested-image
+          path: ${{ runner.temp }}/hw4-image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish to GHCR and GCP Artifact Registry
+    needs: docker
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Check WIF configuration
+        shell: bash
+        env:
+          WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          WIF_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+        run: |
+          if [[ -z "$WIF_PROVIDER" || -z "$WIF_SERVICE_ACCOUNT" ]]; then
+            echo '::error::Set GCP_WIF_PROVIDER and GCP_SERVICE_ACCOUNT before publishing.'
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: hw4-tested-image
+          path: ${{ runner.temp }}
+      - name: Authenticate to Google Cloud using OIDC
+        id: google
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: kimjunseok-hw-20180360
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.GAR_REGISTRY }}
+          username: oauth2accesstoken
+          password: ${{ steps.google.outputs.access_token }}
+      - name: Publish the tested image and verify its digest
+        shell: bash
+        run: |
+          docker load -i "$RUNNER_TEMP/hw4-image.tar"
+          tested_image="$IMAGE:$GITHUB_SHA"
+          push_tag() {
+            local ref="$1" log digest
+            log=$(docker push "$ref") || return 1
+            printf '%s\n' "$log" >&2
+            digest=$(awk '/digest: sha256:/{print $3}' <<< "$log" | tail -n 1)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            printf '%s\n' "$digest"
+          }
+
+          docker tag "$tested_image" "$GAR_IMAGE:$GITHUB_SHA"
+          github_digest=$(push_tag "$tested_image")
+          gcp_digest=$(push_tag "$GAR_IMAGE:$GITHUB_SHA")
+          if [[ "$github_digest" != "$gcp_digest" ]]; then
+            echo '::error::The two commit tags resolved to different digests.'
+            exit 1
+          fi
+
+          docker tag "$tested_image" "$IMAGE:main"
+          docker tag "$tested_image" "$GAR_IMAGE:main"
+          [[ "$(push_tag "$IMAGE:main")" == "$github_digest" ]]
+          [[ "$(push_tag "$GAR_IMAGE:main")" == "$github_digest" ]]
+          {
+            printf '### Published and verified\n\n'
+            printf -- '- `%s:%s` and `:main`\n' "$IMAGE" "$GITHUB_SHA"
+            printf -- '- `%s:%s` and `:main`\n' "$GAR_IMAGE" "$GITHUB_SHA"
+            printf -- '- Digest: `%s`\n' "$github_digest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    name: Open Helm promotion pull request
+    if: github.event_name == 'workflow_dispatch' && inputs.image_tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      TARGET_ENV: ${{ inputs.target_env }}
+      IMAGE_TAG: ${{ inputs.image_tag }}
+    steps:
+      - name: Check promotion inputs and credentials
+        shell: bash
+        env:
+          CONFIG_REPO_TOKEN: ${{ secrets.CONFIG_REPO_TOKEN }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo '::error::Run promotions from main.'; exit 1; }
+          [[ "$TARGET_ENV" =~ ^(dev|stg|prod)$ ]] || { echo '::error::Invalid target environment.'; exit 1; }
+          [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Use a full 40-character commit SHA.'; exit 1; }
+          [[ -n "$CONFIG_REPO_TOKEN" ]] || { echo '::error::The Helm configuration repository token must be set before promotion.'; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CONFIG_REPO }}
+          ref: main
+          token: ${{ secrets.CONFIG_REPO_TOKEN }}
+          path: config
+          persist-credentials: false
+      - name: Verify the published image and open a promotion PR
+        shell: bash
+        working-directory: config
+        env:
+          GH_TOKEN: ${{ secrets.CONFIG_REPO_TOKEN }}
+        run: |
+          file="envs/$TARGET_ENV/values.yaml"
+          [[ -f "$file" && -f charts/todo-app/values.yaml ]] || { echo '::error::Helm values were not found.'; exit 1; }
+          repository=$(yq -r '.image.repository // ""' "$file")
+          if [[ -z "$repository" ]]; then
+            repository=$(yq -r '.image.repository // ""' charts/todo-app/values.yaml)
+          fi
+          [[ "$repository" == "$IMAGE" || "$repository" == "$GAR_IMAGE" ]] || { echo '::error::Unexpected Helm image repository.'; exit 1; }
+          docker buildx imagetools inspect "$repository:$IMAGE_TAG" >/dev/null
+
+          branch="promote/$TARGET_ENV-$IMAGE_TAG"
+          existing_pr=$(gh pr list --repo "$CONFIG_REPO" --head "$branch" --state open --json url --jq '.[0].url // ""')
+          if [[ -n "$existing_pr" ]]; then
+            printf 'Promotion PR: %s\n' "$existing_pr"
+            exit 0
+          fi
+
+          yq -i '.image.tag = strenv(IMAGE_TAG)' "$file"
+          if git diff --quiet -- "$file"; then
+            printf 'The %s environment already uses %s.\n' "$TARGET_ENV" "$IMAGE_TAG"
+            exit 0
+          fi
+
+          gh auth setup-git --hostname github.com
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            git fetch --no-tags origin "refs/heads/$branch"
+            if [[ "$(git diff --name-only "HEAD...FETCH_HEAD")" != "$file" ]] ||
+              ! cmp -s "$file" <(git show "FETCH_HEAD:$file"); then
+              echo '::error::The existing promotion branch has different changes.'
+              exit 1
+            fi
+          else
+            result=$?
+            if (( result != 2 )); then exit "$result"; fi
+            git switch -c "$branch"
+            git add -- "$file"
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "promote($TARGET_ENV): ${IMAGE_TAG:0:12}"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+
+          gh pr create --repo "$CONFIG_REPO" --base main --head "$branch" \
+            --title "promote($TARGET_ENV): ${IMAGE_TAG:0:12}" \
+            --body "Image: $repository:$IMAGE_TAG. Source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$IMAGE_TAG"
